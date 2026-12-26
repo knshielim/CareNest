@@ -16,7 +16,6 @@ Sensors -> Maker UNO <-UART 9600-> Wemos D1 (ESP8266) <-HTTPS-> Firebase Realtim
 | --- | --- |
 | `gateway/carenest_esp8266/` | ESP8266 gateway firmware (Wi-Fi, Firebase, Telegram, offline queue) |
 | `firebase/` | Realtime Database security rules |
-| `docs/screenshots/gateway/` | Test screenshots for the report, with captions in `captions.md` |
 
 ## Gateway (ESP8266) setup
 
