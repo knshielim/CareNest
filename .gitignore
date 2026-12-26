@@ -1,0 +1,9 @@
+# Real Wi-Fi, Firebase and Telegram credentials - never commit
+secrets.h
+
+# Backups and build output
+*.bak
+build/
+.vscode/
+.DS_Store
+Thumbs.db
