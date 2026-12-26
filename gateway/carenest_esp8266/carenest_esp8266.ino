@@ -478,38 +478,41 @@ String buildAlertText(JsonDocument& ev, bool delayed) {
 // Opens a short-lived TLS connection to Telegram and calls one Bot API method (POST, JSON);
 // returns the HTTP code and, when asked, the reply. The Firebase connection is closed first,
 // because the ESP8266 cannot hold two encrypted connections at once.
+// Telegram's root certificate, parsed once and kept (re-parsing it for every request churned the heap)
+BearSSL::X509List* telegramCert = nullptr;
+
 int telegramCall(const char* method, const String& payload, String* response) {
   if (simulateTgOutage) {                     // fault-injection test, see readUsbFakeUno()
     Serial.println("[TG] attempt failed (simulated outage)");
     return -99;
   }
   dbClient.stop();
-  BearSSL::WiFiClientSecure client;
-  BearSSL::X509List* cert = nullptr;
-  if (TELEGRAM_VERIFY_CERT && isTimeValid()) {
-    cert = new BearSSL::X509List(TELEGRAM_CERTIFICATE_ROOT);
-    client.setTrustAnchors(cert);
-  } else {
-    client.setInsecure();
-  }
-  // 1 KB records if Telegram agreed to them; otherwise 8 KB is enough for its handshake and
-  // short replies, and still fits in memory (the 16 KB default does not)
-  if (tgSmallBuf) client.setBufferSizes(TLS_SMALL_BUF, TLS_SMALL_BUF);
-  else client.setBufferSizes(TELEGRAM_TLS_RX, 1024);
+  int code = -1, sslErr = 0;
+  {                                           // the TLS client lives only inside this block
+    BearSSL::WiFiClientSecure client;
+    if (TELEGRAM_VERIFY_CERT && isTimeValid()) {
+      if (!telegramCert) telegramCert = new BearSSL::X509List(TELEGRAM_CERTIFICATE_ROOT);
+      client.setTrustAnchors(telegramCert);
+    } else {
+      client.setInsecure();
+    }
+    // 1 KB records if Telegram agreed to them; otherwise 8 KB is enough for its handshake and
+    // short replies, and still fits in memory (the 16 KB default does not)
+    if (tgSmallBuf) client.setBufferSizes(TLS_SMALL_BUF, TLS_SMALL_BUF);
+    else client.setBufferSizes(TELEGRAM_TLS_RX, 1024);
 
-  HTTPClient http;
-  http.setTimeout(10000);                     // phone hotspots can be slow to answer
-  int code = -1;
-  String url = String("https://api.telegram.org/bot") + TELEGRAM_BOT_TOKEN + "/" + method;
-  if (http.begin(client, url)) {
-    http.addHeader("Content-Type", "application/json");
-    code = http.POST(payload);
-    if (response && code > 0) *response = http.getString();
-    http.end();
-  }
-  int sslErr = client.getLastSSLError();
-  client.stop();
-  delete cert;
+    HTTPClient http;
+    http.setTimeout(10000);                   // phone hotspots can be slow to answer
+    String url = String("https://api.telegram.org/bot") + TELEGRAM_BOT_TOKEN + "/" + method;
+    if (http.begin(client, url)) {
+      http.addHeader("Content-Type", "application/json");
+      code = http.POST(payload);
+      if (response && code > 0) *response = http.getString();
+      http.end();
+    }
+    sslErr = client.getLastSSLError();
+    client.stop();
+  }                                           // client fully destroyed here
   tcpCleanup();
   if (code != 200) Serial.printf("[TG] %s failed, HTTP %d, TLS error %d\n", method, code, sslErr);
   return code;
@@ -1578,6 +1581,7 @@ void loop() {
     JsonDocument ev;
     initEvent(ev, "gateway_started", "info");
     ev["reason"] = ESP.getResetReason();
+    if (ESP.getResetInfoPtr()->reason == REASON_EXCEPTION_RST) ev["info"] = ESP.getResetInfo();   // crash details
     if (LittleFS.exists(RESTART_NOTE_FILE)) {      // restarted on purpose by checkMemory()
       File f = LittleFS.open(RESTART_NOTE_FILE, "r");
       if (f) { ev["note"] = f.readString(); f.close(); }
