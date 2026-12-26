@@ -19,3 +19,7 @@
 // From @BotFather, and the caregiver's chat id (see guide)
 #define TELEGRAM_BOT_TOKEN    "123456789:AA..."
 #define TELEGRAM_CHAT_ID      "123456789"
+
+// Optional: a second family member's chat id. Urgent alerts nobody acknowledges are repeated
+// to this chat too, and this person can also use the bot. Leave it out if there is none.
+// #define TELEGRAM_CHAT_ID_2    "987654321"

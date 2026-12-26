@@ -30,6 +30,16 @@
  *               "CareNest ready" after the UNO restarts
  *   ESP -> UNO  TIME,h,m,s   DOSE,slot,h,m   OPEN,slot   NET,0/1   DEMO,0/1   TARE
  *               resent if no matching ACK within 1 s (3 tries)
+ *
+ * Extra features:
+ *   - UNO watchdog: Telegram alert if the pillbox sends nothing for 60 s, and when it is back
+ *   - Two-way Telegram bot: /status, /remind, /summary, /help (only from the caregiver chat ids)
+ *   - "I'm on it" button on urgent alerts; unacknowledged alerts are repeated (and sent to a
+ *     backup contact, TELEGRAM_CHAT_ID_2) up to 2 times
+ *   - Daily summary on Telegram at 21:00 and in /daily/<date>
+ *   - Low pill stock alert from the load cell (level in control/config/lowPillG)
+ *   - Alert cooldown: at most one high-temperature / no-movement alert per 30 min
+ *   - Hourly averages in /history/<date>/<hour> for dashboard charts
  */
 
 #include <ESP8266WiFi.h>
@@ -41,6 +51,15 @@
 #include <ArduinoJson.h>
 #include <UniversalTelegramBot.h>   // only for TELEGRAM_CERTIFICATE_ROOT
 #include "secrets.h"   // copy secrets.example.h -> secrets.h and fill in (never commit secrets.h)
+// Closed TCP connections wait in TIME_WAIT for a while and each keeps some RAM. With many
+// short TLS connections (Telegram, Firebase) that adds up, so they are released right away.
+struct tcp_pcb;
+extern struct tcp_pcb* tcp_tw_pcbs;
+extern "C" void tcp_abort(struct tcp_pcb* pcb);
+
+#ifndef TELEGRAM_CHAT_ID_2
+#define TELEGRAM_CHAT_ID_2 ""   // optional backup contact for unacknowledged alerts
+#endif
 
 // ------------------------------------------------------------------
 // Configuration
@@ -85,6 +104,25 @@ const unsigned long QUEUE_RETRY_MS = 30000UL;         // retry unsent events eve
 const unsigned long RECONNECT_SETTLE_MS = 3000UL;     // let a phone hotspot's internet come up
 const size_t   QUEUE_MAX_BYTES = 16 * 1024;
 
+// Extra features
+const unsigned long UNO_SILENT_MS      = 60000UL;   // no line from the UNO for this long => alert
+const unsigned long UNO_BOOT_GRACE_MS  = 90000UL;   // give the UNO time to start after a reboot
+const unsigned long TG_POLL_MS         = 30000UL;   // check Telegram for caregiver messages
+const unsigned long TG_POLL_FAST_MS    = 10000UL;   // ...more often while an alert waits for "I'm on it"
+const long          TG_MSG_MAX_AGE_SEC = 120;       // ignore old Telegram commands (like the dashboard)
+const unsigned long ESCALATE_MS        = 300000UL;  // repeat an unacknowledged urgent alert after 5 min
+const unsigned long ESCALATE_DEMO_MS   = 60000UL;   // ...after 1 min in demo mode
+const uint8_t       ESCALATE_MAX_ROUNDS = 2;
+const unsigned long ALERT_COOLDOWN_MS  = 1800000UL; // at most one HOT / NOMOTION alert per 30 min
+const int           SUMMARY_HOUR       = 21;        // daily summary at 9 pm local time
+const float         LOW_PILL_DEFAULT_G = 3.0f;      // low-stock level unless control/config/lowPillG says otherwise
+const float         REFILL_MARGIN_G    = 1.0f;      // weight must rise this much above the level to count as refilled
+const uint8_t       WEIGHT_CONFIRM_N   = 3;         // readings in a row (30 s) before low/refill is believed
+const char*         TODAY_FILE         = "/today.json";
+const uint32_t      LOW_HEAP_BYTES     = 5000;      // below this for LOW_HEAP_MS: save state and restart cleanly
+const unsigned long LOW_HEAP_MS        = 60000UL;
+const char*         RESTART_NOTE_FILE  = "/restart_note.txt";
+
 // ------------------------------------------------------------------
 // Globals
 // ------------------------------------------------------------------
@@ -113,6 +151,10 @@ unsigned long lastPollMs      = 0;
 unsigned long lastTgRetryMs   = 0;
 unsigned long lastQueueRetryMs = 0;
 bool   simulateTgOutage = false;   // test switch: "!tgfail on" in the Serial Monitor
+bool   bootLogged = false;
+uint32_t heapMin = 0xFFFFFFFF;     // lowest free heap seen since boot (sent with the heartbeat)
+unsigned long lowHeapSinceMs = 0;
+unsigned long lastMemLogMs = 0;         // a "gateway_started" event (with the restart reason) is sent once
 
 // Last values from /control, so only changes are forwarded to the UNO
 int    scheduleMin[NUM_SLOTS] = {-1, -1, -1};   // dose time in minutes of the day, -1 = unknown
@@ -131,6 +173,53 @@ UnoCommand cmdQueue[CMD_QUEUE_SIZE];
 uint8_t cmdHead = 0, cmdCount = 0, cmdTries = 0;
 bool    cmdInFlight = false;
 unsigned long cmdSentAtMs = 0;
+
+// --- Extra features: state ---
+// UNO watchdog
+unsigned long lastUnoLineMs = 0;
+bool   unoSilentAlerted = false;
+
+// Latest readings (for /status, history and the low-stock check)
+struct Reading { bool valid; float tempC, humidity, weightG; int light, slot; long idleS; };
+Reading lastReading = {false, 0, 0, 0, 0, 0, 0};
+
+// Low pill stock
+float   lowPillG = LOW_PILL_DEFAULT_G;
+uint8_t lowCount = 0, refillCount = 0;
+bool    lowAlerted = false;
+
+// Alert cooldown
+struct Cooldown { const char* type; unsigned long lastMs; bool used; };
+Cooldown cooldowns[] = { {"temperature_high", 0, false}, {"inactivity", 0, false} };
+
+// Urgent alerts waiting for "I'm on it"
+struct PendingAlert { bool active; uint16_t id; unsigned long firstMs, lastMs; uint8_t rounds; String type; String text; };
+const uint8_t MAX_PENDING = 4;
+PendingAlert pendingAlerts[MAX_PENDING];
+
+// Telegram bot
+int64_t tgOffset = -1;           // next update_id to ask Telegram for (-1 = only the latest)
+unsigned long lastTgPollMs = 0;
+String  tgReplyChat;             // who sent /remind; told when the UNO answers
+
+// Today's numbers for the daily summary (kept in flash so a restart does not reset them)
+struct DayStats {
+  char date[11];
+  uint16_t taken, late, missed, undue, sos, alerts, acked;
+  uint32_t ackSecs;
+  float tMin, tMax;
+  bool summarySent;
+};
+DayStats today;
+
+// Hourly history
+int      histHour = -1;
+char     histDate[11] = "";
+float    hSumT = 0, hSumH = 0, hMaxT = -100, hMinT = 200;
+long     hSumL = 0;
+uint16_t hN = 0;
+String   pendingHistPath, pendingHistBody;
+unsigned long lastClockCheckMs = 0;
 
 // One parsed line from the UNO
 struct UnoLine {
@@ -161,6 +250,10 @@ const EventInfo EVENT_TABLE[] = {
 // ------------------------------------------------------------------
 // Helpers: time
 // ------------------------------------------------------------------
+void tcpCleanup() {
+  while (tcp_tw_pcbs != nullptr) tcp_abort(tcp_tw_pcbs);
+}
+
 bool isTimeValid() {
   return time(nullptr) > 1700000000;   // after Nov 2023 => NTP has synced
 }
@@ -170,6 +263,35 @@ long nowUtc() {
 }
 
 void queueUnoCmd(const String& line, const String& cmdId);
+void logEvent(JsonDocument& ev);
+void notifyAlert(JsonDocument& ev, bool delayed);
+bool sendTelegramTo(const String& chatId, const String& text, uint16_t ackId);
+
+// "45 s", "12 min", "1 h 05 min"
+String fmtDuration(unsigned long secs) {
+  if (secs < 60) return String(secs) + " s";
+  if (secs < 3600) return String(secs / 60) + " min";
+  char b[16];
+  snprintf(b, sizeof(b), "%lu h %02lu min", secs / 3600, (secs % 3600) / 60);
+  return String(b);
+}
+
+// Local date "YYYY-MM-DD" (empty if the clock is not set yet)
+String localDate() {
+  if (!isTimeValid()) return String();
+  time_t now = time(nullptr);
+  struct tm* lt = localtime(&now);
+  char b[11];
+  snprintf(b, sizeof(b), "%04d-%02d-%02d", lt->tm_year + 1900, lt->tm_mon + 1, lt->tm_mday);
+  return String(b);
+}
+
+// A new event document with the device time filled in
+void initEvent(JsonDocument& ev, const char* type, const char* level) {
+  ev["type"]  = type;
+  ev["level"] = level;
+  ev["t"]     = nowUtc();
+}
 
 // Sends the local (Malaysian) time to the UNO as TIME,h,m,s
 void sendTimeToUno() {
@@ -264,6 +386,7 @@ bool firebaseSignIn() {
   http.end();
   int sslErr = client.getLastSSLError();
   client.stop();
+  tcpCleanup();
 
   if (code != 200) {
     Serial.printf("[AUTH] sign-in failed, HTTP %d, TLS error %d, heap %u %s\n",
@@ -305,7 +428,7 @@ int fbRequest(const char* method, const String& path, const String& body, String
     Serial.printf("[FB] %s %s failed, HTTP %d, TLS error %d, heap %u %s\n", method, path.c_str(), code,
                   dbClient.getLastSSLError(), ESP.getFreeHeap(), reply.substring(0, 120).c_str());
     if (code == 401) idToken = "";                   // token expired/invalid: sign in again
-    if (code < 0) dbClient.stop();                   // connection broken: reconnect next time
+    if (code < 0) { dbClient.stop(); tcpCleanup(); } // connection broken: reconnect next time
   }
   if (response) *response = reply;
   return code;
@@ -338,6 +461,13 @@ String buildAlertText(JsonDocument& ev, bool delayed) {
     msg = "⚠️ No movement detected for " + String(ev["value"] | 0) + " minutes.";
   } else if (type == "temperature_high") {
     msg = "🌡️ Medicine storage temperature is high: " + String(ev["value"] | 0.0f, 1) + " °C.";
+  } else if (type == "uno_unresponsive") {
+    msg = "📵 The pillbox has stopped responding (no data for " + fmtDuration(ev["value"] | 0UL) +
+          "). Please check its power and cable.";
+  } else if (type == "uno_recovered") {
+    msg = "✅ The pillbox is responding again (it was silent for " + fmtDuration(ev["value"] | 0UL) + ").";
+  } else if (type == "low_pill_stock") {
+    msg = "💊 Pills are running low (" + String(ev["value"] | 0.0f, 1) + " g left in the box). Please refill it soon.";
   } else {
     msg = "CareNest alert: " + type;
   }
@@ -345,14 +475,15 @@ String buildAlertText(JsonDocument& ev, bool delayed) {
   return msg;
 }
 
-// Opens a short-lived TLS connection to Telegram and sends one message; returns the HTTP code.
-// The Firebase connection is closed first, because the ESP8266 cannot hold two encrypted
-// connections at once.
-int telegramAttempt(const String& payload) {
+// Opens a short-lived TLS connection to Telegram and calls one Bot API method (POST, JSON);
+// returns the HTTP code and, when asked, the reply. The Firebase connection is closed first,
+// because the ESP8266 cannot hold two encrypted connections at once.
+int telegramCall(const char* method, const String& payload, String* response) {
   if (simulateTgOutage) {                     // fault-injection test, see readUsbFakeUno()
     Serial.println("[TG] attempt failed (simulated outage)");
     return -99;
   }
+  dbClient.stop();
   BearSSL::WiFiClientSecure client;
   BearSSL::X509List* cert = nullptr;
   if (TELEGRAM_VERIFY_CERT && isTimeValid()) {
@@ -369,17 +500,23 @@ int telegramAttempt(const String& payload) {
   HTTPClient http;
   http.setTimeout(10000);                     // phone hotspots can be slow to answer
   int code = -1;
-  String url = String("https://api.telegram.org/bot") + TELEGRAM_BOT_TOKEN + "/sendMessage";
+  String url = String("https://api.telegram.org/bot") + TELEGRAM_BOT_TOKEN + "/" + method;
   if (http.begin(client, url)) {
     http.addHeader("Content-Type", "application/json");
     code = http.POST(payload);
+    if (response && code > 0) *response = http.getString();
     http.end();
   }
   int sslErr = client.getLastSSLError();
   client.stop();
   delete cert;
-  if (code != 200) Serial.printf("[TG] attempt failed, HTTP %d, TLS error %d\n", code, sslErr);
+  tcpCleanup();
+  if (code != 200) Serial.printf("[TG] %s failed, HTTP %d, TLS error %d\n", method, code, sslErr);
   return code;
+}
+
+int telegramAttempt(const String& payload) {
+  return telegramCall("sendMessage", payload, nullptr);
 }
 
 // Sends an alert, retrying once (a timeout can mean the reply was lost; a rare duplicate
@@ -404,18 +541,28 @@ bool sendTelegramPayload(const String& payload) {
   return false;
 }
 
-void sendTelegram(const String& text) {
-  if (WiFi.status() != WL_CONNECTED) return;
-  dbClient.stop();
-  Serial.printf("[TG] free heap before send: %u\n", ESP.getFreeHeap());
-
+// Sends a message to one chat. ackId > 0 adds an "I'm on it" button (see handleAckButton).
+// Returns true if Telegram accepted it; otherwise it is kept in flash and retried.
+bool sendTelegramTo(const String& chatId, const String& text, uint16_t ackId) {
   JsonDocument body;
-  body["chat_id"] = TELEGRAM_CHAT_ID;
+  body["chat_id"] = chatId;
   body["text"] = text;
+  if (ackId > 0) {
+    body["reply_markup"]["inline_keyboard"][0][0]["text"] = "✅ I'm on it";
+    body["reply_markup"]["inline_keyboard"][0][0]["callback_data"] = "ack:" + String(ackId);
+  }
   String payload;
   serializeJson(body, payload);
 
-  if (!sendTelegramPayload(payload)) queueTelegram(payload);   // never lose an alert
+  if (WiFi.status() != WL_CONNECTED) { queueTelegram(payload); return false; }
+  Serial.printf("[TG] free heap before send: %u\n", ESP.getFreeHeap());
+  if (sendTelegramPayload(payload)) return true;
+  queueTelegram(payload);                                         // never lose an alert
+  return false;
+}
+
+void sendTelegram(const String& text) {
+  sendTelegramTo(TELEGRAM_CHAT_ID, text, 0);
 }
 
 // Retries alerts that could not be sent earlier
@@ -488,7 +635,7 @@ void flushQueue() {
       sent++;
       JsonDocument ev;
       if (!deserializeJson(ev, line) && strcmp(ev["level"] | "", "info") != 0) {
-        sendTelegram(buildAlertText(ev, true));
+        notifyAlert(ev, true);
       }
     } else {
       if (!failed) { failed = true; rest = LittleFS.open(QUEUE_TMP_FILE, "w"); }
@@ -548,23 +695,123 @@ void handleEvent(const UnoLine& m) {
   if (!info) { Serial.printf("[UNO] unknown message type '%s'\n", m.type); return; }
 
   JsonDocument ev;
-  ev["type"]     = info->type;
-  ev["level"]    = info->level;
-  ev["t"]        = nowUtc();                     // device time (UTC epoch, 0 if unknown)
+  initEvent(ev, info->type, info->level);        // t = device time (UTC epoch, 0 if unknown)
   ev["slot"]     = m.slot;
   ev["slotName"] = SLOT_KEY[m.slot];
   ev["weightG"]  = m.weightG;
   if (strcmp(m.type, "NOMOTION") == 0) ev["value"] = m.idleS / 60;   // minutes without movement
   if (strcmp(m.type, "HOT") == 0)      ev["value"] = m.tempC;
+  logEvent(ev);
+}
 
+// ------------------------------------------------------------------
+// Events: log to Firebase (or the offline queue), count for today, alert the caregiver
+// ------------------------------------------------------------------
+void saveToday();
+void rollDayIfNeeded();
+
+void countForToday(JsonDocument& ev) {
+  rollDayIfNeeded();
+  String type = ev["type"] | "";
+  String level = ev["level"] | "info";
+  bool changed = true;
+  if (type == "dose_taken") today.taken++;
+  else if (type == "dose_taken_late") { today.taken++; today.late++; }
+  else if (type == "dose_missed") today.missed++;
+  else if (type == "pill_taken_off_schedule") today.undue++;
+  else if (type == "sos") today.sos++;
+  else changed = false;
+  if (level != "info") { today.alerts++; changed = true; }
+  if (changed) saveToday();
+}
+
+void logEvent(JsonDocument& ev) {
+  countForToday(ev);
   String evJson;
   serializeJson(ev, evJson);
-
   if (isOnline() && pushEventToFirebase(evJson)) {
     Serial.println("[FB] event pushed: " + evJson);
-    if (strcmp(info->level, "info") != 0) sendTelegram(buildAlertText(ev, false));
+    notifyAlert(ev, false);
   } else {
-    queueEvent(evJson);
+    queueEvent(evJson);                          // alerts go out, marked "Delayed", when it is flushed
+  }
+}
+
+// Repeated alerts about the same slow problem are muted for ALERT_COOLDOWN_MS
+bool inCooldown(const String& type) {
+  for (Cooldown& c : cooldowns) {
+    if (type != c.type) continue;
+    if (c.used && millis() - c.lastMs < ALERT_COOLDOWN_MS) return true;
+    c.used = true;
+    c.lastMs = millis();
+  }
+  return false;
+}
+
+// Urgent alerts that need someone to tap "I'm on it"
+bool needsAck(const String& type) {
+  return type == "sos" || type == "dose_missed" || type == "uno_unresponsive";
+}
+
+uint16_t addPendingAlert(const String& type, const String& text) {
+  uint8_t slot = 0;
+  for (uint8_t i = 0; i < MAX_PENDING; i++) {    // a free slot, else the oldest one
+    if (!pendingAlerts[i].active) { slot = i; break; }
+    if (pendingAlerts[i].firstMs < pendingAlerts[slot].firstMs) slot = i;
+  }
+  PendingAlert& p = pendingAlerts[slot];
+  p.active  = true;
+  p.id      = 1 + (uint16_t)(ESP.random() % 60000);   // random, so a button from before a restart cannot match
+  p.firstMs = p.lastMs = millis();
+  p.rounds  = 0;
+  p.type    = type;
+  p.text    = text;
+  return p.id;
+}
+
+bool anyPendingAlert() {
+  for (PendingAlert& p : pendingAlerts) if (p.active) return true;
+  return false;
+}
+
+void clearPendingAlerts(const String& type) {
+  for (PendingAlert& p : pendingAlerts) if (p.active && p.type == type) p.active = false;
+}
+
+void notifyAlert(JsonDocument& ev, bool delayed) {
+  String type = ev["type"] | "";
+  String level = ev["level"] | "info";
+  if (level == "info") return;
+  if (!delayed && inCooldown(type)) {
+    Serial.println("[ALERT] same alert sent recently, Telegram skipped: " + type);
+    return;
+  }
+  String text = buildAlertText(ev, delayed);
+  uint16_t ackId = needsAck(type) ? addPendingAlert(type, text) : 0;
+  sendTelegramTo(TELEGRAM_CHAT_ID, text, ackId);
+}
+
+// Repeats urgent alerts nobody acknowledged, also to the backup contact if there is one
+void checkEscalations() {
+  unsigned long interval = (demoSetting == 1) ? ESCALATE_DEMO_MS : ESCALATE_MS;
+  for (PendingAlert& p : pendingAlerts) {
+    if (!p.active || millis() - p.lastMs < interval) continue;
+    unsigned long waitedS = (millis() - p.firstMs) / 1000;
+    if (p.rounds >= ESCALATE_MAX_ROUNDS) {        // give up and record it
+      p.active = false;
+      JsonDocument ev;
+      initEvent(ev, "alert_unacknowledged", "info");
+      ev["alertType"] = p.type;
+      ev["value"] = waitedS;
+      logEvent(ev);
+      continue;
+    }
+    p.rounds++;
+    p.lastMs = millis();
+    String msg = "⏰ Not acknowledged after " + fmtDuration(waitedS) + ":\n" + p.text;
+    Serial.printf("[ALERT] escalation %u for %s\n", p.rounds, p.type.c_str());
+    sendTelegramTo(TELEGRAM_CHAT_ID, msg, p.id);
+    if (strlen(TELEGRAM_CHAT_ID_2) > 0) sendTelegramTo(TELEGRAM_CHAT_ID_2, "👥 Backup contact: " + msg, p.id);
   }
 }
 
@@ -580,7 +827,61 @@ void syncUno() {
   lastNetPushMs = 0;                               // NET goes out on the next loop
 }
 
+// Low pill stock: alert once when the weight stays under the level, re-arm after a refill
+void checkLowPill(float w) {
+  if (w < -1.0f) return;                           // scale not ready or not zeroed
+  if (!lowAlerted) {
+    lowCount = (w < lowPillG) ? lowCount + 1 : 0;
+    if (lowCount >= WEIGHT_CONFIRM_N) {
+      lowAlerted = true;
+      lowCount = 0;
+      saveToday();
+      JsonDocument ev;
+      initEvent(ev, "low_pill_stock", "alert");
+      ev["value"] = w;
+      ev["weightG"] = w;
+      logEvent(ev);
+    }
+  } else {
+    refillCount = (w > lowPillG + REFILL_MARGIN_G) ? refillCount + 1 : 0;
+    if (refillCount >= WEIGHT_CONFIRM_N) {
+      lowAlerted = false;
+      refillCount = 0;
+      saveToday();
+      JsonDocument ev;
+      initEvent(ev, "pills_refilled", "info");
+      ev["value"] = w;
+      ev["weightG"] = w;
+      logEvent(ev);
+    }
+  }
+}
+
+// A STATUS line: remember it, add it to this hour's averages and today's min/max
+void recordReading(const UnoLine& m) {
+  lastReading = {true, m.tempC, m.humidity, m.weightG, m.light, m.slot, m.idleS};
+  hSumT += m.tempC; hSumH += m.humidity; hSumL += m.light; hN++;
+  if (m.tempC > hMaxT) hMaxT = m.tempC;
+  if (m.tempC < hMinT) hMinT = m.tempC;
+  if (today.tMax < -50 || m.tempC > today.tMax) today.tMax = m.tempC;
+  if (today.tMin > 150 || m.tempC < today.tMin) today.tMin = m.tempC;
+  checkLowPill(m.weightG);
+}
+
 void handleUnoLine(const String& line) {
+  // Watchdog: any line means the UNO is alive
+  if (unoSilentAlerted) {
+    unoSilentAlerted = false;
+    clearPendingAlerts("uno_unresponsive");
+    JsonDocument ev;
+    initEvent(ev, "uno_recovered", "notice");
+    ev["value"] = (millis() - lastUnoLineMs) / 1000;
+    lastUnoLineMs = millis();
+    logEvent(ev);
+    syncUno();                                     // it may have restarted: resend time and schedule
+  }
+  lastUnoLineMs = millis();
+
   if (line.startsWith("ACK,")) {                   // the UNO accepted a command
     handleAck(line.substring(4));
     return;
@@ -596,6 +897,7 @@ void handleUnoLine(const String& line) {
     return;
   }
   if (strcmp(m.type, "STATUS") == 0) {
+    recordReading(m);
     if (isOnline()) updateStatus(m);
   } else {
     handleEvent(m);
@@ -628,6 +930,13 @@ void readUsbFakeUno() {
       if (usbLineBuffer == "!tgfail on" || usbLineBuffer == "!tgfail off") {
         simulateTgOutage = usbLineBuffer.endsWith("on");
         Serial.println(simulateTgOutage ? "[TEST] Telegram outage simulated" : "[TEST] Telegram outage ended");
+      } else if (usbLineBuffer == "!summary") {   // test: send the daily summary now
+        sendDailySummary();
+      } else if (usbLineBuffer == "!hour") {      // test: close this hour's history now
+        flushHistoryHour();
+        sendPendingHistory();
+      } else if (usbLineBuffer == "!poll") {      // test: check Telegram now
+        pollTelegram();
       } else if (usbLineBuffer.length() > 0) {
         Serial.println("[USB->as UNO] " + usbLineBuffer);
         handleUnoLine(usbLineBuffer);
@@ -661,7 +970,12 @@ void finishUnoCmd(bool ok) {
   UnoCommand& c = cmdQueue[cmdHead];
   if (ok) Serial.println("[UNO] ACK " + c.line);
   else    Serial.println("[UNO] no ACK, giving up: " + c.line);
-  if (c.cmdId.length() > 0 && isOnline()) setCommandStatus(ok ? "done" : "failed");
+  if (c.cmdId == "tg") {                           // started from Telegram: answer there
+    sendTelegramTo(tgReplyChat, ok ? "✅ The reminder is now running on the pillbox."
+                                   : "❌ The pillbox did not answer. Please check its power and cable.", 0);
+  } else if (c.cmdId.length() > 0 && isOnline()) {
+    setCommandStatus(ok ? "done" : "failed");
+  }
   cmdHead = (cmdHead + 1) % CMD_QUEUE_SIZE;
   cmdCount--;
   cmdInFlight = false;
@@ -754,6 +1068,7 @@ void pollControl() {
     }
   }
   // config: {"demoMode":true}
+  if (doc["config"]["lowPillG"].is<float>()) lowPillG = doc["config"]["lowPillG"].as<float>();
   if (doc["config"]["demoMode"].is<bool>()) {
     int demo = doc["config"]["demoMode"].as<bool>() ? 1 : 0;
     if (demo != demoSetting) {
@@ -771,6 +1086,383 @@ void pollControl() {
 }
 
 // ------------------------------------------------------------------
+// UNO watchdog
+// ------------------------------------------------------------------
+void checkUnoWatchdog() {
+  if (unoSilentAlerted || millis() < UNO_BOOT_GRACE_MS) return;
+  if (millis() - lastUnoLineMs < UNO_SILENT_MS) return;
+  unoSilentAlerted = true;
+  Serial.println("[UNO] no data from the pillbox, alerting");
+  JsonDocument ev;
+  initEvent(ev, "uno_unresponsive", "alert");
+  ev["value"] = (millis() - lastUnoLineMs) / 1000;
+  logEvent(ev);
+}
+
+// ------------------------------------------------------------------
+// Daily numbers, daily summary and hourly history
+// ------------------------------------------------------------------
+void resetToday(const String& date) {
+  memset(&today, 0, sizeof(today));
+  strncpy(today.date, date.c_str(), sizeof(today.date) - 1);
+  today.tMin = 200;                                // "no reading yet"
+  today.tMax = -100;
+}
+
+void saveToday() {
+  JsonDocument d;
+  d["date"] = today.date;
+  d["taken"] = today.taken;   d["late"] = today.late;     d["missed"] = today.missed;
+  d["undue"] = today.undue;   d["sos"] = today.sos;       d["alerts"] = today.alerts;
+  d["acked"] = today.acked;   d["ackSecs"] = today.ackSecs;
+  d["tMin"] = today.tMin;     d["tMax"] = today.tMax;     d["sent"] = today.summarySent;
+  d["low"] = lowAlerted;                           // not daily, but must also survive a restart
+  File f = LittleFS.open(TODAY_FILE, "w");
+  if (!f) return;
+  serializeJson(d, f);
+  f.close();
+}
+
+void loadToday() {
+  resetToday("");
+  File f = LittleFS.open(TODAY_FILE, "r");
+  if (!f) return;
+  JsonDocument d;
+  if (!deserializeJson(d, f)) {
+    strncpy(today.date, d["date"] | "", sizeof(today.date) - 1);
+    today.taken = d["taken"] | 0;  today.late = d["late"] | 0;   today.missed = d["missed"] | 0;
+    today.undue = d["undue"] | 0;  today.sos = d["sos"] | 0;     today.alerts = d["alerts"] | 0;
+    today.acked = d["acked"] | 0;  today.ackSecs = d["ackSecs"] | 0;
+    today.tMin = d["tMin"] | 200.0f; today.tMax = d["tMax"] | -100.0f;
+    today.summarySent = d["sent"] | false;
+    lowAlerted = d["low"] | false;
+  }
+  f.close();
+}
+
+int adherencePct() {
+  int due = today.taken + today.missed;
+  return due > 0 ? (today.taken * 100 + due / 2) / due : -1;
+}
+
+void writeDaily() {
+  if (!isOnline() || today.date[0] == 0) return;
+  JsonDocument d;
+  d["taken"] = today.taken;        d["late"] = today.late;       d["missed"] = today.missed;
+  d["offSchedule"] = today.undue;  d["sos"] = today.sos;         d["alerts"] = today.alerts;
+  d["acknowledged"] = today.acked;
+  if (today.acked > 0) d["avgAckS"] = today.ackSecs / today.acked;
+  if (adherencePct() >= 0) d["adherencePct"] = adherencePct();
+  if (today.tMax > -50) { d["tempMin"] = serialized(String(today.tMin, 1)); d["tempMax"] = serialized(String(today.tMax, 1)); }
+  String body;
+  serializeJson(d, body);
+  fbRequest("PUT", String("/daily/") + today.date, body, nullptr);
+}
+
+// Starts a new day at local midnight (the finished day is saved to /daily first)
+void rollDayIfNeeded() {
+  String d = localDate();
+  if (d.length() == 0 || d == today.date) return;
+  if (today.date[0] == 0) {                        // counted before the clock was set: keep the counts
+    strncpy(today.date, d.c_str(), sizeof(today.date) - 1);
+  } else {
+    writeDaily();
+    resetToday(d);
+  }
+  saveToday();
+}
+
+String summaryText() {
+  String s = String("📋 CareNest daily summary, ") + today.date + "\n";
+  if (today.taken + today.missed == 0) {
+    s += "💊 No doses recorded yet today\n";
+  } else {
+    s += "💊 Doses: " + String(today.taken) + " taken";
+    if (today.late > 0) s += " (" + String(today.late) + " late)";
+    s += ", " + String(today.missed) + " missed. Adherence " + String(adherencePct()) + "%\n";
+  }
+  s += "⚠️ Taken off schedule: " + String(today.undue) + " · 🚨 SOS: " + String(today.sos) + "\n";
+  if (today.tMax > -50) s += "🌡️ Temperature: " + String(today.tMin, 1) + " to " + String(today.tMax, 1) + " °C\n";
+  s += "🔔 Alerts: " + String(today.alerts);
+  if (today.acked > 0) s += ", " + String(today.acked) + " acknowledged (average " + fmtDuration(today.ackSecs / today.acked) + ")";
+  return s;
+}
+
+void sendDailySummary() {
+  rollDayIfNeeded();
+  sendTelegram(summaryText());
+  writeDaily();
+}
+
+// Closes the current hour: averages go to /history/<date>/<hour> (kept and retried if offline)
+void flushHistoryHour() {
+  if (hN == 0 || histDate[0] == 0) return;
+  JsonDocument d;
+  d["tempC"]    = serialized(String(hSumT / hN, 1));
+  d["tempMin"]  = serialized(String(hMinT, 1));
+  d["tempMax"]  = serialized(String(hMaxT, 1));
+  d["humidity"] = serialized(String(hSumH / hN, 0));
+  d["light"]    = hSumL / hN;
+  if (lastReading.valid) d["weightG"] = serialized(String(lastReading.weightG, 1));
+  d["samples"]  = hN;
+  pendingHistBody = "";
+  serializeJson(d, pendingHistBody);
+  char path[32];
+  snprintf(path, sizeof(path), "/history/%s/%02d", histDate, histHour);
+  pendingHistPath = path;
+  hSumT = hSumH = 0; hSumL = 0; hN = 0; hMaxT = -100; hMinT = 200;
+  Serial.println("[HIST] " + pendingHistPath + " " + pendingHistBody);
+}
+
+void sendPendingHistory() {
+  if (pendingHistPath.length() == 0 || !isOnline()) return;
+  if (fbRequest("PUT", pendingHistPath, pendingHistBody, nullptr) == 200) {
+    pendingHistPath = "";
+    pendingHistBody = "";
+  }
+}
+
+// Runs every few seconds: new day, new hour, 9 pm summary
+void checkClock() {
+  if (!isTimeValid()) return;
+  rollDayIfNeeded();
+  time_t now = time(nullptr);
+  struct tm* lt = localtime(&now);
+  int hour = lt->tm_hour;
+  if (histHour < 0) {
+    histHour = hour;
+    localDate().toCharArray(histDate, sizeof(histDate));
+  } else if (hour != histHour) {
+    flushHistoryHour();
+    histHour = hour;
+    localDate().toCharArray(histDate, sizeof(histDate));
+  }
+  sendPendingHistory();
+  if (hour >= SUMMARY_HOUR && !today.summarySent && isOnline()) {
+    today.summarySent = true;
+    saveToday();
+    sendDailySummary();
+  }
+}
+
+// ------------------------------------------------------------------
+// Two-way Telegram bot
+// ------------------------------------------------------------------
+String chatIdString(int64_t id) {
+  char b[24];
+  snprintf(b, sizeof(b), "%lld", (long long)id);
+  return String(b);
+}
+
+bool isAllowedChat(int64_t id) {
+  if (id == atoll(TELEGRAM_CHAT_ID)) return true;
+  return strlen(TELEGRAM_CHAT_ID_2) > 0 && id == atoll(TELEGRAM_CHAT_ID_2);
+}
+
+String helpText() {
+  return "CareNest bot commands:\n"
+         "/status: live readings from the pillbox\n"
+         "/remind: start a dose reminder now\n"
+         "/summary: today's doses and alerts\n\n"
+         "Urgent alerts have an \"I'm on it\" button. If nobody taps it, the alert is repeated.";
+}
+
+String nextDoseLine() {
+  if (!isTimeValid()) return "";
+  time_t now = time(nullptr);
+  struct tm* lt = localtime(&now);
+  int cur = lt->tm_hour * 60 + lt->tm_min;
+  int best = -1, bestSlot = -1, first = -1, firstSlot = -1;
+  for (int i = 0; i < NUM_SLOTS; i++) {
+    int m = scheduleMin[i];
+    if (m < 0) continue;
+    if (m > cur && (best < 0 || m < best)) { best = m; bestSlot = i; }
+    if (first < 0 || m < first) { first = m; firstSlot = i; }
+  }
+  if (best < 0) { best = first; bestSlot = firstSlot; }
+  if (best < 0) return "";
+  char b[64];
+  snprintf(b, sizeof(b), "⏰ Next dose: %s at %02d:%02d\n", SLOT_KEY[bestSlot], best / 60, best % 60);
+  return String(b);
+}
+
+String statusText() {
+  String s = "📊 CareNest status\n";
+  if (!lastReading.valid) {
+    s += "Pillbox: no data yet\n";
+  } else {
+    if (unoSilentAlerted) s += "📵 Pillbox: NOT responding (" + fmtDuration((millis() - lastUnoLineMs) / 1000) + ")\n";
+    else s += "✅ Pillbox: responding\n";
+    s += "🌡️ " + String(lastReading.tempC, 1) + " °C · 💧 " + String(lastReading.humidity, 0) + " % humidity\n";
+    s += "💊 Pills in box: " + String(lastReading.weightG, 1) + " g";
+    s += lowAlerted ? " (low, please refill)\n" : "\n";
+  }
+  s += nextDoseLine();
+  s += "📅 Today: " + String(today.taken) + " taken, " + String(today.missed) + " missed\n";
+  s += "📶 Wi-Fi " + String(WiFi.RSSI()) + " dBm";
+  if (demoSetting == 1) s += " · demo mode ON";
+  return s;
+}
+
+void answerCallback(const String& callbackId, const String& text) {
+  JsonDocument b;
+  b["callback_query_id"] = callbackId;
+  b["text"] = text;
+  String payload;
+  serializeJson(b, payload);
+  telegramCall("answerCallbackQuery", payload, nullptr);
+}
+
+// Starts a reminder from Telegram; the reply comes when the UNO answers (finishUnoCmd)
+void startRemoteRemind(int slot, const String& chat, const String& who) {
+  tgReplyChat = chat;
+  queueUnoCmd("OPEN," + String(slot), "tg");
+  JsonDocument ev;
+  initEvent(ev, "remote_reminder", "info");
+  ev["slot"] = slot;
+  ev["slotName"] = SLOT_KEY[slot];
+  ev["by"] = who;
+  ev["via"] = "telegram";
+  logEvent(ev);
+}
+
+void handleAckButton(uint16_t id, const String& who, const String& callbackId) {
+  for (PendingAlert& p : pendingAlerts) {
+    if (!p.active || p.id != id) continue;
+    p.active = false;
+    unsigned long secs = (millis() - p.firstMs) / 1000;
+    today.acked++;
+    today.ackSecs += secs;
+    saveToday();
+    answerCallback(callbackId, "Thanks, marked as handled");
+    String msg = "👍 " + who + " is handling it (after " + fmtDuration(secs) + ").";
+    sendTelegramTo(TELEGRAM_CHAT_ID, msg, 0);
+    if (p.rounds > 0 && strlen(TELEGRAM_CHAT_ID_2) > 0) sendTelegramTo(TELEGRAM_CHAT_ID_2, msg, 0);
+    JsonDocument ev;
+    initEvent(ev, "alert_acknowledged", "info");
+    ev["alertType"] = p.type;
+    ev["value"] = secs;
+    ev["by"] = who;
+    logEvent(ev);
+    return;
+  }
+  answerCallback(callbackId, "This alert was already handled.");
+}
+
+void handleTgMessage(JsonObject m) {
+  int64_t chat = m["chat"]["id"] | (int64_t)0;
+  String who = m["from"]["first_name"] | "Someone";
+  if (!isAllowedChat(chat)) {                       // security: strangers who find the bot get nothing
+    Serial.printf("[BOT] message from unknown chat %lld ignored\n", (long long)chat);
+    JsonDocument ev;
+    initEvent(ev, "telegram_rejected", "info");
+    ev["by"] = who;
+    logEvent(ev);
+    return;
+  }
+  long date = m["date"] | 0L;
+  if (isTimeValid() && labs(nowUtc() - date) > TG_MSG_MAX_AGE_SEC) {
+    Serial.println("[BOT] old message ignored");
+    return;
+  }
+  String text = m["text"] | "";
+  text.trim();
+  text.toLowerCase();
+  int at = text.indexOf('@');                      // "/status@CareNestAlertBot"
+  int sp = text.indexOf(' ');
+  if (at > 0 && (sp < 0 || at < sp)) text.remove(at, (sp < 0 ? text.length() : sp) - at);
+  String chatStr = chatIdString(chat);
+  Serial.println("[BOT] " + who + ": " + text);
+
+  if (text.startsWith("/status")) {
+    sendTelegramTo(chatStr, statusText(), 0);
+  } else if (text.startsWith("/summary")) {
+    rollDayIfNeeded();
+    sendTelegramTo(chatStr, summaryText(), 0);
+  } else if (text.startsWith("/remind")) {
+    String arg = text.substring(7);
+    arg.trim();
+    int slot = -1;
+    for (int i = 0; i < NUM_SLOTS; i++) if (arg == SLOT_KEY[i] || arg == String(i)) slot = i;
+    if (slot >= 0) {
+      startRemoteRemind(slot, chatStr, who);
+    } else {                                       // no slot given: offer buttons
+      JsonDocument b;
+      b["chat_id"] = chatStr;
+      b["text"] = "Which dose should the pillbox remind about now?";
+      for (int i = 0; i < NUM_SLOTS; i++) {
+        b["reply_markup"]["inline_keyboard"][0][i]["text"] = SLOT_KEY[i];
+        b["reply_markup"]["inline_keyboard"][0][i]["callback_data"] = "remind:" + String(i);
+      }
+      String payload;
+      serializeJson(b, payload);
+      telegramCall("sendMessage", payload, nullptr);
+    }
+  } else {
+    sendTelegramTo(chatStr, helpText(), 0);        // /start, /help or anything else
+  }
+}
+
+void handleTgCallback(JsonObject c) {
+  String callbackId = c["id"] | "";
+  String data = c["data"] | "";
+  String who = c["from"]["first_name"] | "Someone";
+  int64_t chat = c["message"]["chat"]["id"] | (int64_t)0;
+  if (!isAllowedChat(chat)) {
+    answerCallback(callbackId, "Not allowed");
+    return;
+  }
+  Serial.println("[BOT] button " + data + " by " + who);
+  if (data.startsWith("ack:")) {
+    handleAckButton((uint16_t)data.substring(4).toInt(), who, callbackId);
+  } else if (data.startsWith("remind:")) {
+    int slot = data.substring(7).toInt();
+    if (slot < 0 || slot >= NUM_SLOTS) return;
+    answerCallback(callbackId, String("Starting the ") + SLOT_KEY[slot] + " reminder");
+    startRemoteRemind(slot, chatIdString(chat), who);
+  }
+}
+
+// Asks Telegram for new messages and button taps (short request, no long polling, so the
+// gateway keeps serving the UNO; one TLS connection at a time)
+void pollTelegram() {
+  lastTgPollMs = millis();
+  JsonDocument req;
+  req["offset"] = tgOffset;
+  req["limit"] = 5;
+  req["timeout"] = 0;
+  req["allowed_updates"][0] = "message";
+  req["allowed_updates"][1] = "callback_query";
+  String payload;
+  serializeJson(req, payload);
+  String resp;
+  if (telegramCall("getUpdates", payload, &resp) != 200) return;
+
+  JsonDocument filter;
+  JsonObject f = filter["result"][0].to<JsonObject>();
+  f["update_id"] = true;
+  f["message"]["chat"]["id"] = true;
+  f["message"]["from"]["first_name"] = true;
+  f["message"]["text"] = true;
+  f["message"]["date"] = true;
+  f["callback_query"]["id"] = true;
+  f["callback_query"]["data"] = true;
+  f["callback_query"]["from"]["first_name"] = true;
+  f["callback_query"]["message"]["chat"]["id"] = true;
+  JsonDocument res;
+  DeserializationError err = deserializeJson(res, resp, DeserializationOption::Filter(filter));
+  resp = String();                                 // free the raw reply before answering
+  if (err) { Serial.printf("[BOT] bad reply: %s\n", err.c_str()); return; }
+
+  for (JsonObject u : res["result"].as<JsonArray>()) {
+    int64_t uid = u["update_id"] | (int64_t)0;
+    if (uid + 1 > tgOffset) tgOffset = uid + 1;    // Telegram forgets updates below the offset
+    if (u["message"].is<JsonObject>()) handleTgMessage(u["message"].as<JsonObject>());
+    else if (u["callback_query"].is<JsonObject>()) handleTgCallback(u["callback_query"].as<JsonObject>());
+  }
+}
+
+// ------------------------------------------------------------------
 // Heartbeat (lets the dashboard show "device offline")
 // ------------------------------------------------------------------
 void sendHeartbeat() {
@@ -780,6 +1472,8 @@ void sendHeartbeat() {
   st["rssi"] = WiFi.RSSI();
   st["freeHeap"] = ESP.getFreeHeap();
   st["uptimeS"] = millis() / 1000;
+  st["heapMin"] = heapMin;
+  st["maxBlock"] = ESP.getMaxFreeBlockSize();
   String body;
   serializeJson(st, body);
   fbRequest("PATCH", "/status", body, nullptr);
@@ -806,6 +1500,28 @@ void onBackOnline() {
 }
 
 // ------------------------------------------------------------------
+// Memory watch: logs free memory, and restarts cleanly (state is in flash) if it stays too low
+// ------------------------------------------------------------------
+void checkMemory() {
+  uint32_t h = ESP.getFreeHeap();
+  if (h < heapMin) heapMin = h;
+  if (millis() - lastMemLogMs > 60000UL) {
+    lastMemLogMs = millis();
+    Serial.printf("[MEM] free %u, largest block %u, lowest %u\n", h, ESP.getMaxFreeBlockSize(), heapMin);
+  }
+  if (h >= LOW_HEAP_BYTES) { lowHeapSinceMs = 0; return; }
+  if (lowHeapSinceMs == 0) { lowHeapSinceMs = millis(); return; }
+  if (millis() - lowHeapSinceMs < LOW_HEAP_MS) return;
+  Serial.printf("[MEM] free memory below %u bytes for a minute, restarting\n", LOW_HEAP_BYTES);
+  saveToday();
+  File f = LittleFS.open(RESTART_NOTE_FILE, "w");
+  if (f) { f.print("low_memory"); f.close(); }
+  dbClient.stop();
+  delay(100);
+  ESP.restart();
+}
+
+// ------------------------------------------------------------------
 // Setup & loop
 // ------------------------------------------------------------------
 void setup() {
@@ -822,6 +1538,8 @@ void setup() {
   basePath = String("/devices/") + DEVICE_ID;
 
   if (!LittleFS.begin()) Serial.println("[FS] LittleFS mount failed");
+  loadToday();
+  lastUnoLineMs = millis();
 
   connectWifi();
   configTime(TZ_OFFSET_SEC, 0, "pool.ntp.org", "time.google.com");
@@ -855,6 +1573,19 @@ void loop() {
     dbClient.stop();             // free the dead connection's ~6 KB now, so reconnecting has room
     Serial.printf("[NET] went offline, free heap %u\n", ESP.getFreeHeap());
   }
+  if (online && !bootLogged) {   // record why the gateway (re)started, for diagnosing crashes
+    bootLogged = true;
+    JsonDocument ev;
+    initEvent(ev, "gateway_started", "info");
+    ev["reason"] = ESP.getResetReason();
+    if (LittleFS.exists(RESTART_NOTE_FILE)) {      // restarted on purpose by checkMemory()
+      File f = LittleFS.open(RESTART_NOTE_FILE, "r");
+      if (f) { ev["note"] = f.readString(); f.close(); }
+      LittleFS.remove(RESTART_NOTE_FILE);
+    }
+    ev["freeHeap"] = ESP.getFreeHeap();
+    logEvent(ev);
+  }
   if (online && !wasOnline && offlineSinceMs == 0) {
     offlineSinceMs = 1;          // first connection after boot
     flushQueue();
@@ -875,4 +1606,15 @@ void loop() {
   }
 
   pushNetState();
+
+  // Extra features
+  checkMemory();
+  checkUnoWatchdog();
+  if (millis() - lastClockCheckMs > 5000UL) {
+    lastClockCheckMs = millis();
+    checkClock();
+  }
+  if (online) checkEscalations();
+  unsigned long tgEvery = anyPendingAlert() ? TG_POLL_FAST_MS : TG_POLL_MS;
+  if (isOnline() && !cmdInFlight && millis() - lastTgPollMs > tgEvery) pollTelegram();
 }

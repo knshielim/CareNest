@@ -20,6 +20,14 @@
           }
         },
 
+        "history": {
+          ".write": "auth != null && root.child('devices').child($deviceId).child('members').child(auth.uid).val() === 'device'"
+        },
+
+        "daily": {
+          ".write": "auth != null && root.child('devices').child($deviceId).child('members').child(auth.uid).val() === 'device'"
+        },
+
         "control": {
           "command": {
             ".write": "auth != null && root.child('devices').child($deviceId).child('members').child(auth.uid).exists()",

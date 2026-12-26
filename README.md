@@ -39,4 +39,29 @@ Sensors -> Maker UNO <-UART 9600-> Wemos D1 (ESP8266) <-HTTPS-> Firebase Realtim
 | `events/{id}` | Gateway | type, level, slot, value, timestamps |
 | `control/command` | Dashboard | `remind` / `tare`, slot, id, ts, status |
 | `control/schedule` | Dashboard | `morning`, `noon`, `night` as `"HH:MM"` |
-| `control/config` | Dashboard | `demoMode` |
+| `control/config` | Dashboard | `demoMode`, `lowPillG` (low-stock level in grams, default 3) |
+| `history/{date}/{hour}` | Gateway | hourly averages: temperature (avg/min/max), humidity, light, weight, samples |
+| `daily/{date}` | Gateway | doses taken/late/missed, off-schedule, SOS, alerts, acknowledged, adherence %, temperature range |
+
+### Telegram bot
+
+Alerts go to the caregiver chat (`TELEGRAM_CHAT_ID`, plus an optional backup contact `TELEGRAM_CHAT_ID_2`). The bot only answers those chats:
+
+| Command | What it does |
+| --- | --- |
+| `/status` | Live readings, pill weight, next dose, today's doses, Wi-Fi |
+| `/remind [morning\|noon\|night]` | Starts a reminder on the pillbox now (buttons if no slot is given) |
+| `/summary` | Today's summary (also sent automatically at 21:00) |
+| `/help` | List of commands |
+
+SOS, missed-dose and "pillbox not responding" alerts carry an **I'm on it** button. If nobody taps it, the alert is repeated (after 5 min, or 1 min in demo mode) up to two times, also to the backup contact.
+
+### Other gateway features
+
+- Watchdog: alert if the UNO sends nothing for 60 s, and a "responding again" message (plus a resync) when it is back.
+- Low pill stock alert from the load cell, re-armed after a refill.
+- Cooldown: at most one high-temperature or no-movement alert per 30 minutes.
+- Offline queue in flash for events and alerts; delayed alerts are marked as such.
+- Memory watch: closed TCP connections are released at once; if free memory stays under 5 KB for a minute the gateway saves its state and restarts. Each start is logged as a `gateway_started` event with the reset reason.
+
+Serial Monitor test commands: `!summary`, `!hour`, `!poll`, `!tgfail on|off`.
