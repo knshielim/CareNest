@@ -1,0 +1,38 @@
+{
+  "rules": {
+    "devices": {
+      "$deviceId": {
+        ".read": "auth != null && data.child('members').child(auth.uid).exists()",
+
+        "members": {
+          ".write": false
+        },
+
+        "status": {
+          ".write": "auth != null && root.child('devices').child($deviceId).child('members').child(auth.uid).val() === 'device'"
+        },
+
+        "events": {
+          ".indexOn": ["t", "server_ts"],
+          "$eventId": {
+            ".write": "auth != null && !data.exists() && root.child('devices').child($deviceId).child('members').child(auth.uid).val() === 'device'",
+            ".validate": "newData.hasChildren(['type', 'level'])"
+          }
+        },
+
+        "control": {
+          "command": {
+            ".write": "auth != null && root.child('devices').child($deviceId).child('members').child(auth.uid).exists()",
+            ".validate": "newData.hasChildren(['cmd', 'id', 'ts', 'status'])"
+          },
+          "schedule": {
+            ".write": "auth != null && root.child('devices').child($deviceId).child('members').child(auth.uid).val() === 'caregiver'"
+          },
+          "config": {
+            ".write": "auth != null && root.child('devices').child($deviceId).child('members').child(auth.uid).val() === 'caregiver'"
+          }
+        }
+      }
+    }
+  }
+}
