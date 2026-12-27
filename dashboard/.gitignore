@@ -1,0 +1,5 @@
+.vercel
+.env*
+
+# Real Firebase settings. See js/config.example.js
+js/config.js
